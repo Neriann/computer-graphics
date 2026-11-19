@@ -14,16 +14,24 @@
 #include <vector>
 
 #include <imgui.h>
+#include <stb_image.h>
 
 namespace application {
 
 namespace {
 
-constexpr int max_objects = 3;
+constexpr int max_objects = 5;
 constexpr uint32_t max_point_lights = 32;
 constexpr uint32_t max_spot_lights = 16;
 constexpr uint32_t max_debug_triangle_vertices = 4096;
 constexpr uint32_t max_debug_line_vertices = 8192;
+
+constexpr int mesh_dodecahedron = 0;
+constexpr int mesh_plane = 1;
+constexpr int mesh_count = 2;
+
+// bit 0 of the push constant flags: animated multi-sampling of the albedo.
+constexpr uint32_t push_flag_animated_sampling = 1u;
 
 struct SceneUniform {
 	alignas(16) math::Mat4 view_projection;
@@ -36,14 +44,26 @@ struct SceneUniform {
 
 static_assert(sizeof(SceneUniform) == 144, "Scene UBO layout must match std140");
 
+// Element of a dynamic uniform buffer. The current element is selected with a
+// dynamic offset in vkCmdBindDescriptorSets.
 struct ModelUniform {
 	alignas(16) math::Mat4 model;
-	alignas(16) float albedo[4];
-	alignas(16) float specular_color[4];
-	alignas(16) float material[4];
+	alignas(16) float tint[4];
+	alignas(16) float specular_color[4]; // rgb - color, w - strength
+	alignas(16) float material[4];       // x - shininess, y - emissive, z - UV scale
 };
 
 static_assert(sizeof(ModelUniform) == 112, "Model UBO layout must match std140");
+
+struct ObjectPushConstants {
+	uint32_t flags;
+	float time;
+	float emissive_scale;
+	float padding;
+};
+
+static_assert(sizeof(ObjectPushConstants) == 16,
+              "Push constant block must be 16 bytes");
 
 struct PointLightGpu {
 	alignas(16) float position[4];
@@ -70,22 +90,26 @@ static_assert(sizeof(DebugVertex) == 6 * sizeof(float),
 
 struct ObjectSettings {
 	bool visible = true;
+	int mesh_index = mesh_dodecahedron;
+	int material_index = 0;
 	math::Vec3 position{};
 	math::Vec3 rotation{};
 	math::Vec3 scale{ 1.0f, 1.0f, 1.0f };
-	math::Vec3 albedo{ 0.8f, 0.8f, 0.8f };
+	math::Vec3 tint{ 1.0f, 1.0f, 1.0f };
 	math::Vec3 specular_color{ 1.0f, 1.0f, 1.0f };
 	float shininess = 64.0f;
-	float specular_strength = 0.5f;
-	bool use_vertex_color = false;
+	float specular_strength = 0.6f;
+	float emissive_strength = 1.0f;
+	float uv_scale = 1.0f;
+	bool nontrivial_sampling = false;
 };
 
 struct AnimationSettings {
 	bool playing = true;
 	float speed = 0.8f;
 	float radius = 1.6f;
-	float vertical_amplitude = 0.9f;
-	float spin_speed = 55.0f;
+	float vertical_amplitude = 0.45f;
+	float spin_speed = 35.0f;
 	float phase = 0.0f;
 	float time = 0.0f;
 
@@ -107,14 +131,14 @@ struct AnimationSettings {
 };
 
 struct CameraSettings {
-	math::Vec3 position{ 0.0f, 1.5f, 9.5f };
+	math::Vec3 position{ 0.0f, 1.7f, 10.5f };
 	float yaw = 0.0f;
-	float pitch = -0.156f;
+	float pitch = -0.1f;
 	float fov_degrees = 45.0f;
 	float near_plane = 0.1f;
 	float far_plane = 100.0f;
 	bool perspective = true;
-	float ortho_scale = 3.6f;
+	float ortho_scale = 4.0f;
 };
 
 struct PointLightSettings {
@@ -145,12 +169,82 @@ struct LightingSettings {
 	std::vector<SpotLightSettings> spot_lights;
 };
 
-struct GpuObject {
-	VkBuffer uniform_buffer = VK_NULL_HANDLE;
-	VmaAllocation uniform_allocation = VK_NULL_HANDLE;
-	ModelUniform* uniform_mapped = nullptr;
+struct Texture {
+	VkImage image = VK_NULL_HANDLE;
+	VmaAllocation allocation = VK_NULL_HANDLE;
+	VkImageView view = VK_NULL_HANDLE;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	bool srgb = false;
+	std::string path;
+};
+
+struct Material {
+	std::string name;
+	int albedo_texture = 0;
+	int specular_texture = 0;
+	int emissive_texture = 0;
 	VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
 };
+
+struct GpuMesh {
+	VkBuffer vertex_buffer = VK_NULL_HANDLE;
+	VmaAllocation vertex_allocation = VK_NULL_HANDLE;
+	VkBuffer index_buffer = VK_NULL_HANDLE;
+	VmaAllocation index_allocation = VK_NULL_HANDLE;
+	uint32_t index_count = 0;
+};
+
+struct MaterialDefinition {
+	const char* name;
+	const char* albedo;
+	const char* specular;
+	const char* emissive;
+};
+
+// A missing specular or emissive texture is replaced by a one-pixel black
+// texture, so the corresponding contribution becomes exactly zero.
+constexpr MaterialDefinition material_definitions[] = {
+	{
+		"Neon Grid",
+		"assets/textures/albedo_grid.png",
+		"assets/textures/specular_grid.png",
+		"assets/textures/emissive_noise.png",
+	},
+	{
+		"Bricks",
+		"assets/textures/albedo_bricks.png",
+		"assets/textures/specular_bricks.png",
+		nullptr,
+	},
+	{
+		"Wood",
+		"assets/textures/albedo_wood.png",
+		"assets/textures/specular_wood.png",
+		nullptr,
+	},
+	{
+		"Marble",
+		"assets/textures/albedo_marble.png",
+		"assets/textures/specular_marble.png",
+		nullptr,
+	},
+	{
+		"Metal Panels",
+		"assets/textures/albedo_metal.png",
+		"assets/textures/specular_metal.png",
+		"assets/textures/emissive_circuit.png",
+	},
+	{
+		"Stone Floor",
+		"assets/textures/albedo_floor.png",
+		"assets/textures/specular_floor.png",
+		nullptr,
+	},
+};
+
+constexpr int material_count =
+	int(sizeof(material_definitions) / sizeof(material_definitions[0]));
 
 VkShaderModule vertex_shader_module = VK_NULL_HANDLE;
 VkShaderModule fragment_shader_module = VK_NULL_HANDLE;
@@ -158,7 +252,7 @@ VkShaderModule debug_vertex_shader_module = VK_NULL_HANDLE;
 VkShaderModule debug_fragment_shader_module = VK_NULL_HANDLE;
 
 VkDescriptorSetLayout scene_set_layout = VK_NULL_HANDLE;
-VkDescriptorSetLayout model_set_layout = VK_NULL_HANDLE;
+VkDescriptorSetLayout material_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
 VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;
 
@@ -168,9 +262,14 @@ VkPipelineLayout debug_pipeline_layout = VK_NULL_HANDLE;
 VkPipeline debug_triangle_pipeline = VK_NULL_HANDLE;
 VkPipeline debug_line_pipeline = VK_NULL_HANDLE;
 
-VkBuffer vertex_buffer = VK_NULL_HANDLE;
-VmaAllocation vertex_buffer_allocation = VK_NULL_HANDLE;
-uint32_t vertex_count = 0;
+VkCommandPool upload_command_pool = VK_NULL_HANDLE;
+
+VkSampler texture_sampler = VK_NULL_HANDLE;
+
+VkBuffer model_uniform_buffer = VK_NULL_HANDLE;
+VmaAllocation model_uniform_allocation = VK_NULL_HANDLE;
+uint8_t* model_uniform_mapped = nullptr;
+VkDeviceSize model_uniform_stride = 0;
 
 VkBuffer scene_uniform_buffer = VK_NULL_HANDLE;
 VmaAllocation scene_uniform_allocation = VK_NULL_HANDLE;
@@ -194,11 +293,16 @@ VmaAllocation debug_line_allocation = VK_NULL_HANDLE;
 DebugVertex* debug_line_mapped = nullptr;
 uint32_t debug_line_vertex_count = 0;
 
-GpuObject gpu_objects[max_objects];
+GpuMesh gpu_meshes[mesh_count];
+std::vector<Texture> textures;
+std::vector<Material> materials;
+
 ObjectSettings objects[max_objects];
 AnimationSettings animation;
 CameraSettings camera;
 LightingSettings lighting;
+
+float sampling_time = 0.0f;
 
 std::vector<char> readFile(const std::string& path) {
 	std::ifstream file(path, std::ios::ate | std::ios::binary);
@@ -276,6 +380,446 @@ bool createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
 	}
 	if (mapped != nullptr) {
 		*mapped = info.pMappedData;
+	}
+	return true;
+}
+
+bool createDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                             VkBuffer& buffer, VmaAllocation& allocation) {
+	const VkBufferCreateInfo buffer_info = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = size,
+		.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	};
+
+	const VmaAllocationCreateInfo allocation_info = {
+		.usage = VMA_MEMORY_USAGE_AUTO,
+		.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+	};
+
+	if (vmaCreateBuffer(graphics::internal::context.allocator, &buffer_info,
+	                    &allocation_info, &buffer, &allocation, nullptr) != VK_SUCCESS) {
+		return false;
+	}
+	return true;
+}
+
+VkCommandBuffer beginUploadCommands() {
+	const VkCommandBufferAllocateInfo allocate_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = upload_command_pool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1,
+	};
+
+	VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+	if (vkAllocateCommandBuffers(graphics::internal::context.device, &allocate_info,
+	                             &command_buffer) != VK_SUCCESS) {
+		return VK_NULL_HANDLE;
+	}
+
+	const VkCommandBufferBeginInfo begin_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+
+	vkBeginCommandBuffer(command_buffer, &begin_info);
+	return command_buffer;
+}
+
+void endUploadCommands(VkCommandBuffer command_buffer) {
+	vkEndCommandBuffer(command_buffer);
+
+	const VkSubmitInfo submit_info = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &command_buffer,
+	};
+
+	vkQueueSubmit(graphics::internal::context.graphics_queue, 1, &submit_info,
+	              VK_NULL_HANDLE);
+	vkQueueWaitIdle(graphics::internal::context.graphics_queue);
+	vkFreeCommandBuffers(graphics::internal::context.device, upload_command_pool,
+	                     1, &command_buffer);
+}
+
+bool uploadBuffer(VkBuffer destination, const void* data, VkDeviceSize size) {
+	VkBuffer staging_buffer = VK_NULL_HANDLE;
+	VmaAllocation staging_allocation = VK_NULL_HANDLE;
+	void* staging_mapped = nullptr;
+
+	if (!createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+	                  staging_buffer, staging_allocation, &staging_mapped)) {
+		return false;
+	}
+
+	std::memcpy(staging_mapped, data, size_t(size));
+
+	VkCommandBuffer command_buffer = beginUploadCommands();
+	if (command_buffer == VK_NULL_HANDLE) {
+		vmaDestroyBuffer(graphics::internal::context.allocator, staging_buffer,
+		                 staging_allocation);
+		return false;
+	}
+
+	const VkBufferCopy copy_region = {
+		.srcOffset = 0,
+		.dstOffset = 0,
+		.size = size,
+	};
+	vkCmdCopyBuffer(command_buffer, staging_buffer, destination, 1, &copy_region);
+
+	endUploadCommands(command_buffer);
+
+	vmaDestroyBuffer(graphics::internal::context.allocator, staging_buffer,
+	                 staging_allocation);
+	return true;
+}
+
+bool createGpuMesh(const mesh::MeshData& data, GpuMesh& gpu_mesh) {
+	const VkDeviceSize vertex_size =
+		VkDeviceSize(data.vertices.size()) * sizeof(mesh::Vertex);
+	const VkDeviceSize index_size =
+		VkDeviceSize(data.indices.size()) * sizeof(uint32_t);
+
+	if (!createDeviceLocalBuffer(vertex_size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+	                             gpu_mesh.vertex_buffer, gpu_mesh.vertex_allocation)) {
+		std::cerr << "Failed to create device-local vertex buffer\n";
+		return false;
+	}
+	if (!uploadBuffer(gpu_mesh.vertex_buffer, data.vertices.data(), vertex_size)) {
+		std::cerr << "Failed to upload vertex buffer\n";
+		return false;
+	}
+
+	if (!createDeviceLocalBuffer(index_size, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+	                             gpu_mesh.index_buffer, gpu_mesh.index_allocation)) {
+		std::cerr << "Failed to create device-local index buffer\n";
+		return false;
+	}
+	if (!uploadBuffer(gpu_mesh.index_buffer, data.indices.data(), index_size)) {
+		std::cerr << "Failed to upload index buffer\n";
+		return false;
+	}
+
+	gpu_mesh.index_count = uint32_t(data.indices.size());
+	return true;
+}
+
+void transitionImageLayout(VkCommandBuffer command_buffer, VkImage image,
+                           VkImageLayout old_layout, VkImageLayout new_layout,
+                           uint32_t base_mip_level, uint32_t mip_count) {
+	const VkImageMemoryBarrier barrier = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.oldLayout = old_layout,
+		.newLayout = new_layout,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = image,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.baseMipLevel = base_mip_level,
+			.levelCount = mip_count,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+	};
+
+	VkPipelineStageFlags source_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	VkPipelineStageFlags destination_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	VkAccessFlags source_access = 0;
+	VkAccessFlags destination_access = 0;
+
+	if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED &&
+	    new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+		source_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		destination_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		destination_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+	} else if (old_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+	           new_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+		source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		destination_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		source_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+		destination_access = VK_ACCESS_TRANSFER_READ_BIT;
+	} else if (old_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+	           new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+		source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		destination_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		source_access = VK_ACCESS_TRANSFER_WRITE_BIT;
+		destination_access = VK_ACCESS_SHADER_READ_BIT;
+	} else if (old_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+	           new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+		source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		destination_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		source_access = VK_ACCESS_TRANSFER_READ_BIT;
+		destination_access = VK_ACCESS_SHADER_READ_BIT;
+	}
+
+	VkImageMemoryBarrier mutable_barrier = barrier;
+	mutable_barrier.srcAccessMask = source_access;
+	mutable_barrier.dstAccessMask = destination_access;
+
+	vkCmdPipelineBarrier(command_buffer, source_stage, destination_stage, 0,
+	                     0, nullptr, 0, nullptr, 1, &mutable_barrier);
+}
+
+bool createTextureFromPixels(const uint8_t* pixels, uint32_t width, uint32_t height,
+                             bool srgb, const std::string& name, Texture& texture) {
+	const VkFormat format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+	const uint32_t mip_levels =
+		uint32_t(std::floor(std::log2(float(std::max(width, height))))) + 1;
+
+	const VkImageCreateInfo image_info = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = format,
+		.extent = { width, height, 1 },
+		.mipLevels = mip_levels,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+		         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+		         VK_IMAGE_USAGE_SAMPLED_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+
+	const VmaAllocationCreateInfo allocation_info = {
+		.usage = VMA_MEMORY_USAGE_AUTO,
+	};
+
+	VkImage image = VK_NULL_HANDLE;
+	VmaAllocation allocation = VK_NULL_HANDLE;
+	if (vmaCreateImage(graphics::internal::context.allocator, &image_info,
+	                   &allocation_info, &image, &allocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to create image for texture " << name << '\n';
+		return false;
+	}
+
+	const VkDeviceSize image_size = VkDeviceSize(width) * height * 4;
+	VkBuffer staging_buffer = VK_NULL_HANDLE;
+	VmaAllocation staging_allocation = VK_NULL_HANDLE;
+	void* staging_mapped = nullptr;
+	if (!createBuffer(image_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+	                  staging_buffer, staging_allocation, &staging_mapped)) {
+		std::cerr << "Failed to create staging buffer for texture " << name << '\n';
+		vmaDestroyImage(graphics::internal::context.allocator, image, allocation);
+		return false;
+	}
+	std::memcpy(staging_mapped, pixels, size_t(image_size));
+
+	VkCommandBuffer command_buffer = beginUploadCommands();
+	if (command_buffer == VK_NULL_HANDLE) {
+		vmaDestroyBuffer(graphics::internal::context.allocator, staging_buffer,
+		                 staging_allocation);
+		vmaDestroyImage(graphics::internal::context.allocator, image, allocation);
+		return false;
+	}
+
+	transitionImageLayout(command_buffer, image, VK_IMAGE_LAYOUT_UNDEFINED,
+	                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, mip_levels);
+
+	const VkBufferImageCopy copy_region = {
+		.bufferOffset = 0,
+		.bufferRowLength = 0,
+		.bufferImageHeight = 0,
+		.imageSubresource = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.mipLevel = 0,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+		.imageOffset = { 0, 0, 0 },
+		.imageExtent = { width, height, 1 },
+	};
+	vkCmdCopyBufferToImage(command_buffer, staging_buffer, image,
+	                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
+
+	if (mip_levels > 1) {
+		transitionImageLayout(command_buffer, image,
+		                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 1);
+
+		for (uint32_t level = 1; level < mip_levels; ++level) {
+			VkImageBlit blit = {};
+			blit.srcSubresource = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.mipLevel = level - 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			};
+			blit.srcOffsets[0] = { 0, 0, 0 };
+			blit.srcOffsets[1] = {
+				int32_t(std::max(1u, width >> (level - 1))),
+				int32_t(std::max(1u, height >> (level - 1))),
+				1,
+			};
+			blit.dstSubresource = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.mipLevel = level,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			};
+			blit.dstOffsets[0] = { 0, 0, 0 };
+			blit.dstOffsets[1] = {
+				int32_t(std::max(1u, width >> level)),
+				int32_t(std::max(1u, height >> level)),
+				1,
+			};
+
+			vkCmdBlitImage(command_buffer, image,
+			               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			               image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			               1, &blit, VK_FILTER_LINEAR);
+
+			transitionImageLayout(command_buffer, image,
+			                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			                      level, 1);
+		}
+
+		transitionImageLayout(command_buffer, image,
+		                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		                      0, mip_levels);
+	} else {
+		transitionImageLayout(command_buffer, image,
+		                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+	}
+
+	endUploadCommands(command_buffer);
+
+	vmaDestroyBuffer(graphics::internal::context.allocator, staging_buffer,
+	                 staging_allocation);
+
+	const VkImageViewCreateInfo view_info = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.image = image,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = format,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.baseMipLevel = 0,
+			.levelCount = mip_levels,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+	};
+
+	VkImageView view = VK_NULL_HANDLE;
+	if (vkCreateImageView(graphics::internal::context.device, &view_info,
+	                      nullptr, &view) != VK_SUCCESS) {
+		std::cerr << "Failed to create image view for texture " << name << '\n';
+		vmaDestroyImage(graphics::internal::context.allocator, image, allocation);
+		return false;
+	}
+
+	texture.image = image;
+	texture.allocation = allocation;
+	texture.view = view;
+	texture.width = width;
+	texture.height = height;
+	texture.srgb = srgb;
+	texture.path = name;
+	return true;
+}
+
+bool createSolidTexture(uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha,
+                        const std::string& name, Texture& texture) {
+	const uint8_t pixel[4] = { red, green, blue, alpha };
+	return createTextureFromPixels(pixel, 1, 1, false, name, texture);
+}
+
+bool loadTextureFile(const std::string& path, bool srgb, Texture& texture) {
+	const std::string candidates[] = {
+		path,
+		std::string("../") + path,
+		std::string("../../") + path,
+	};
+
+	int width = 0;
+	int height = 0;
+	int channels = 0;
+	stbi_uc* pixels = nullptr;
+
+	for (const auto& candidate : candidates) {
+		pixels = stbi_load(candidate.c_str(), &width, &height, &channels, STBI_rgb_alpha);
+		if (pixels != nullptr) {
+			break;
+		}
+	}
+
+	if (pixels == nullptr) {
+		std::cerr << "Failed to load texture " << path << '\n';
+		return false;
+	}
+
+	const bool result = createTextureFromPixels(pixels, uint32_t(width), uint32_t(height),
+	                                            srgb, path, texture);
+	stbi_image_free(pixels);
+	return result;
+}
+
+int findOrLoadTexture(const std::string& path, bool srgb) {
+	if (path.empty()) {
+		return 0;
+	}
+	for (size_t i = 0; i < textures.size(); ++i) {
+		if (textures[i].path == path && textures[i].srgb == srgb) {
+			return int(i);
+		}
+	}
+
+	Texture texture;
+	if (!loadTextureFile(path, srgb, texture)) {
+		return 0;
+	}
+	textures.push_back(std::move(texture));
+	return int(textures.size()) - 1;
+}
+
+bool createTextureSampler() {
+	const VkSamplerCreateInfo sampler_info = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,
+		.minFilter = VK_FILTER_LINEAR,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.compareOp = VK_COMPARE_OP_NEVER,
+		.minLod = 0.0f,
+		.maxLod = VK_LOD_CLAMP_NONE,
+	};
+
+	if (vkCreateSampler(graphics::internal::context.device, &sampler_info,
+	                    nullptr, &texture_sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create texture sampler\n";
+		return false;
+	}
+	return true;
+}
+
+bool buildMaterials() {
+	Texture black;
+	if (!createSolidTexture(0, 0, 0, 255, "<black 1x1>", black)) {
+		std::cerr << "Failed to create black fallback texture\n";
+		return false;
+	}
+	textures.push_back(std::move(black));
+
+	for (const MaterialDefinition& definition : material_definitions) {
+		Material material;
+		material.name = definition.name;
+		material.albedo_texture = findOrLoadTexture(definition.albedo, true);
+		material.specular_texture = findOrLoadTexture(
+			definition.specular == nullptr ? "" : definition.specular, false);
+		material.emissive_texture = findOrLoadTexture(
+			definition.emissive == nullptr ? "" : definition.emissive, true);
+		materials.push_back(std::move(material));
 	}
 	return true;
 }
@@ -406,33 +950,61 @@ bool createDescriptorLayoutsAndPool() {
 		return false;
 	}
 
-	const VkDescriptorSetLayoutBinding model_binding = {
-		.binding = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = 1,
-		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	const VkDescriptorSetLayoutBinding material_bindings[] = {
+		{
+			.binding = 0,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 2,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 3,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
 	};
 
-	const VkDescriptorSetLayoutCreateInfo model_layout_info = {
+	const VkDescriptorSetLayoutCreateInfo material_layout_info = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1,
-		.pBindings = &model_binding,
+		.bindingCount = uint32_t(sizeof(material_bindings) / sizeof(material_bindings[0])),
+		.pBindings = material_bindings,
 	};
 
-	if (vkCreateDescriptorSetLayout(graphics::internal::context.device, &model_layout_info,
-	                                nullptr, &model_set_layout) != VK_SUCCESS) {
-		std::cerr << "Failed to create model descriptor set layout\n";
+	if (vkCreateDescriptorSetLayout(graphics::internal::context.device, &material_layout_info,
+	                                nullptr, &material_set_layout) != VK_SUCCESS) {
+		std::cerr << "Failed to create material descriptor set layout\n";
 		return false;
 	}
 
 	const VkDescriptorPoolSize pool_sizes[] = {
-		{ .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1 + max_objects },
+		{ .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1 },
 		{ .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2 },
+		{
+			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.descriptorCount = uint32_t(material_count),
+		},
+		{
+			.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = uint32_t(material_count) * 3,
+		},
 	};
 
 	const VkDescriptorPoolCreateInfo pool_info = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.maxSets = 1 + max_objects,
+		.maxSets = uint32_t(1 + material_count),
 		.poolSizeCount = uint32_t(sizeof(pool_sizes) / sizeof(pool_sizes[0])),
 		.pPoolSizes = pool_sizes,
 	};
@@ -469,14 +1041,19 @@ bool createBuffers() {
 		return false;
 	}
 
-	for (int i = 0; i < max_objects; ++i) {
-		if (!createBuffer(sizeof(ModelUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-		                  gpu_objects[i].uniform_buffer,
-		                  gpu_objects[i].uniform_allocation,
-		                  reinterpret_cast<void**>(&gpu_objects[i].uniform_mapped))) {
-			std::cerr << "Failed to create model uniform buffer #" << i << '\n';
-			return false;
-		}
+	VkPhysicalDeviceProperties properties{};
+	vkGetPhysicalDeviceProperties(graphics::internal::context.physical_device, &properties);
+	const VkDeviceSize alignment =
+		std::max<VkDeviceSize>(VkDeviceSize(properties.limits.minUniformBufferOffsetAlignment), 1);
+	model_uniform_stride =
+		(VkDeviceSize(sizeof(ModelUniform)) + alignment - 1) / alignment * alignment;
+
+	if (!createBuffer(model_uniform_stride * max_objects,
+	                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+	                  model_uniform_buffer, model_uniform_allocation,
+	                  reinterpret_cast<void**>(&model_uniform_mapped))) {
+		std::cerr << "Failed to create dynamic model uniform buffer\n";
+		return false;
 	}
 
 	if (!createBuffer(sizeof(DebugVertex) * max_debug_triangle_vertices,
@@ -511,21 +1088,20 @@ bool allocateDescriptors() {
 		return false;
 	}
 
-	VkDescriptorSetLayout model_layouts[max_objects] = {
-		model_set_layout, model_set_layout, model_set_layout,
-	};
+	std::vector<VkDescriptorSetLayout> material_layouts(size_t(material_count),
+	                                                   material_set_layout);
+	std::vector<VkDescriptorSet> material_sets(size_t(material_count), VK_NULL_HANDLE);
 
-	const VkDescriptorSetAllocateInfo model_allocate = {
+	const VkDescriptorSetAllocateInfo material_allocate = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 		.descriptorPool = descriptor_pool,
-		.descriptorSetCount = max_objects,
-		.pSetLayouts = model_layouts,
+		.descriptorSetCount = uint32_t(material_count),
+		.pSetLayouts = material_layouts.data(),
 	};
 
-	VkDescriptorSet model_sets[max_objects]{};
-	if (vkAllocateDescriptorSets(graphics::internal::context.device, &model_allocate,
-	                             model_sets) != VK_SUCCESS) {
-		std::cerr << "Failed to allocate model descriptor sets\n";
+	if (vkAllocateDescriptorSets(graphics::internal::context.device, &material_allocate,
+	                             material_sets.data()) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate material descriptor sets\n";
 		return false;
 	}
 
@@ -578,46 +1154,88 @@ bool allocateDescriptors() {
 	                       uint32_t(sizeof(scene_writes) / sizeof(scene_writes[0])),
 	                       scene_writes, 0, nullptr);
 
-	for (int i = 0; i < max_objects; ++i) {
-		gpu_objects[i].descriptor_set = model_sets[i];
+	const VkDescriptorBufferInfo model_buffer_info = {
+		.buffer = model_uniform_buffer,
+		.offset = 0,
+		.range = sizeof(ModelUniform),
+	};
 
-		const VkDescriptorBufferInfo model_buffer_info = {
-			.buffer = gpu_objects[i].uniform_buffer,
-			.offset = 0,
-			.range = sizeof(ModelUniform),
+	for (int i = 0; i < material_count; ++i) {
+		Material& material = materials[size_t(i)];
+		material.descriptor_set = material_sets[size_t(i)];
+
+		const Texture& albedo = textures[size_t(material.albedo_texture)];
+		const Texture& specular = textures[size_t(material.specular_texture)];
+		const Texture& emissive = textures[size_t(material.emissive_texture)];
+
+		const VkDescriptorImageInfo albedo_info = {
+			.sampler = texture_sampler,
+			.imageView = albedo.view,
+			.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		};
+		const VkDescriptorImageInfo specular_info = {
+			.sampler = texture_sampler,
+			.imageView = specular.view,
+			.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		};
+		const VkDescriptorImageInfo emissive_info = {
+			.sampler = texture_sampler,
+			.imageView = emissive.view,
+			.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 		};
 
-		const VkWriteDescriptorSet write = {
-			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = gpu_objects[i].descriptor_set,
-			.dstBinding = 0,
-			.descriptorCount = 1,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.pBufferInfo = &model_buffer_info,
+		const VkWriteDescriptorSet writes[] = {
+			{
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = material.descriptor_set,
+				.dstBinding = 0,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+				.pBufferInfo = &model_buffer_info,
+			},
+			{
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = material.descriptor_set,
+				.dstBinding = 1,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				.pImageInfo = &albedo_info,
+			},
+			{
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = material.descriptor_set,
+				.dstBinding = 2,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				.pImageInfo = &specular_info,
+			},
+			{
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = material.descriptor_set,
+				.dstBinding = 3,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				.pImageInfo = &emissive_info,
+			},
 		};
 
-		vkUpdateDescriptorSets(graphics::internal::context.device, 1, &write, 0, nullptr);
+		vkUpdateDescriptorSets(graphics::internal::context.device,
+		                       uint32_t(sizeof(writes) / sizeof(writes[0])),
+		                       writes, 0, nullptr);
 	}
 	return true;
 }
 
-bool createVertexBuffer() {
-	const std::vector<mesh::Vertex> vertices = mesh::createDodecahedron(1.0f);
-	if (vertices.empty()) {
-		std::cerr << "Failed to generate dodecahedron geometry\n";
+bool createMeshes() {
+	const mesh::MeshData dodecahedron = mesh::createDodecahedron(1.0f);
+	if (!createGpuMesh(dodecahedron, gpu_meshes[mesh_dodecahedron])) {
 		return false;
 	}
 
-	void* mapped = nullptr;
-	const VkDeviceSize size = VkDeviceSize(vertices.size()) * sizeof(mesh::Vertex);
-	if (!createBuffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-	                  vertex_buffer, vertex_buffer_allocation, &mapped)) {
-		std::cerr << "Failed to create vertex buffer\n";
+	const mesh::MeshData plane = mesh::createPlane(1.0f, 1.0f);
+	if (!createGpuMesh(plane, gpu_meshes[mesh_plane])) {
 		return false;
 	}
-
-	std::memcpy(mapped, vertices.data(), size_t(size));
-	vertex_count = uint32_t(vertices.size());
 	return true;
 }
 
@@ -660,13 +1278,13 @@ bool createMainPipeline() {
 			.location = 1,
 			.binding = 0,
 			.format = VK_FORMAT_R32G32B32_SFLOAT,
-			.offset = offsetof(mesh::Vertex, color),
+			.offset = offsetof(mesh::Vertex, normal),
 		},
 		{
 			.location = 2,
 			.binding = 0,
-			.format = VK_FORMAT_R32G32B32_SFLOAT,
-			.offset = offsetof(mesh::Vertex, normal),
+			.format = VK_FORMAT_R32G32_SFLOAT,
+			.offset = offsetof(mesh::Vertex, tex_coord),
 		},
 	};
 
@@ -738,12 +1356,20 @@ bool createMainPipeline() {
 		.pDynamicStates = dynamic_states,
 	};
 
-	const VkDescriptorSetLayout set_layouts[] = { scene_set_layout, model_set_layout };
+	const VkDescriptorSetLayout set_layouts[] = { scene_set_layout, material_set_layout };
+
+	const VkPushConstantRange push_constant_range = {
+		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		.offset = 0,
+		.size = sizeof(ObjectPushConstants),
+	};
 
 	const VkPipelineLayoutCreateInfo layout_info = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
 		.setLayoutCount = 2,
 		.pSetLayouts = set_layouts,
+		.pushConstantRangeCount = 1,
+		.pPushConstantRanges = &push_constant_range,
 	};
 
 	if (vkCreatePipelineLayout(graphics::internal::context.device, &layout_info,
@@ -937,47 +1563,91 @@ bool createDebugResources() {
 }
 
 void resetScene() {
+	// 0 - animated neon dodecahedron with animated multi-sampling.
 	objects[0] = {
 		.visible = true,
+		.mesh_index = mesh_dodecahedron,
+		.material_index = 0,
 		.position = { 0.0f, 0.0f, 0.0f },
 		.rotation = { 0.0f, 0.0f, 0.0f },
 		.scale = { 1.0f, 1.0f, 1.0f },
-		.albedo = { 0.72f, 0.70f, 0.66f },
-		.specular_color = { 1.0f, 1.0f, 1.0f },
-		.shininess = 64.0f,
-		.specular_strength = 0.45f,
-		.use_vertex_color = false,
+		.tint = { 1.0f, 1.0f, 1.0f },
+		.specular_color = { 0.9f, 0.95f, 1.0f },
+		.shininess = 96.0f,
+		.specular_strength = 0.8f,
+		.emissive_strength = 0.55f,
+		.uv_scale = 1.0f,
+		.nontrivial_sampling = true,
 	};
+	// 1 - brick dodecahedron.
 	objects[1] = {
 		.visible = true,
-		.position = { -2.7f, 1.2f, -0.4f },
+		.mesh_index = mesh_dodecahedron,
+		.material_index = 1,
+		.position = { -2.8f, -1.05f, -0.3f },
 		.rotation = { 25.0f, 40.0f, 0.0f },
-		.scale = { 0.45f, 0.45f, 0.45f },
-		.albedo = { 0.95f, 0.45f, 0.18f },
-		.specular_color = { 1.0f, 0.9f, 0.7f },
-		.shininess = 48.0f,
-		.specular_strength = 0.5f,
-		.use_vertex_color = false,
+		.scale = { 0.5f, 0.5f, 0.5f },
+		.tint = { 1.0f, 1.0f, 1.0f },
+		.specular_color = { 1.0f, 0.8f, 0.6f },
+		.shininess = 32.0f,
+		.specular_strength = 0.55f,
+		.emissive_strength = 0.0f,
+		.uv_scale = 1.0f,
 	};
+	// 2 - marble dodecahedron.
 	objects[2] = {
 		.visible = true,
-		.position = { 2.7f, -1.0f, 0.7f },
+		.mesh_index = mesh_dodecahedron,
+		.material_index = 3,
+		.position = { 2.8f, -1.15f, 0.8f },
 		.rotation = { -20.0f, -35.0f, 15.0f },
-		.scale = { 0.35f, 0.35f, 0.35f },
-		.albedo = { 0.18f, 0.45f, 1.0f },
-		.specular_color = { 0.8f, 0.9f, 1.0f },
-		.shininess = 48.0f,
-		.specular_strength = 0.5f,
-		.use_vertex_color = false,
+		.scale = { 0.42f, 0.42f, 0.42f },
+		.tint = { 1.0f, 1.0f, 1.0f },
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.shininess = 128.0f,
+		.specular_strength = 0.9f,
+		.emissive_strength = 0.0f,
+		.uv_scale = 1.0f,
+	};
+	// 3 - stone floor.
+	objects[3] = {
+		.visible = true,
+		.mesh_index = mesh_plane,
+		.material_index = 5,
+		.position = { 0.0f, -1.6f, 0.0f },
+		.rotation = { 0.0f, 0.0f, 0.0f },
+		.scale = { 30.0f, 1.0f, 30.0f },
+		.tint = { 1.0f, 1.0f, 1.0f },
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.shininess = 24.0f,
+		.specular_strength = 0.45f,
+		.emissive_strength = 0.0f,
+		.uv_scale = 8.0f,
+	};
+	// 4 - metal wall with emissive circuit texture.
+	objects[4] = {
+		.visible = true,
+		.mesh_index = mesh_plane,
+		.material_index = 4,
+		.position = { 0.0f, 3.4f, -8.0f },
+		.rotation = { 90.0f, 0.0f, 0.0f },
+		.scale = { 44.0f, 1.0f, 14.0f },
+		.tint = { 1.0f, 1.0f, 1.0f },
+		.specular_color = { 0.9f, 0.9f, 1.0f },
+		.shininess = 64.0f,
+		.specular_strength = 0.6f,
+		.emissive_strength = 0.22f,
+		.uv_scale = 4.0f,
 	};
 
 	animation = {};
 	camera = {};
+	sampling_time = 0.0f;
 
 	lighting = {};
-	lighting.ambient_intensity = 0.06f;
+	lighting.ambient_intensity = 0.14f;
 	lighting.directional_direction = { 0.35f, 0.75f, 0.55f };
-	lighting.directional_intensity = 0.45f;
+	lighting.directional_intensity = 0.70f;
 	lighting.point_lights = {
 		{
 			.enabled = true,
@@ -1006,8 +1676,11 @@ void resetScene() {
 }
 
 void updateAnimation() {
+	const float delta_time = ImGui::GetIO().DeltaTime;
+	sampling_time += delta_time;
+
 	if (animation.playing) {
-		animation.time += ImGui::GetIO().DeltaTime * animation.speed;
+		animation.time += delta_time * animation.speed;
 	}
 }
 
@@ -1056,6 +1729,37 @@ void addSpotLight() {
 	});
 }
 
+const char* meshName(int mesh_index) {
+	return mesh_index == mesh_plane ? "Plane" : "Dodecahedron";
+}
+
+const char* textureName(int texture_index) {
+	if (texture_index < 0 || texture_index >= int(textures.size())) {
+		return "<none>";
+	}
+	const Texture& texture = textures[size_t(texture_index)];
+	if (texture.path == "<black 1x1>") {
+		return "black 1x1 fallback";
+	}
+	const size_t slash = texture.path.find_last_of('/');
+	return slash == std::string::npos
+		? texture.path.c_str()
+		: texture.path.c_str() + slash + 1;
+}
+
+void drawTransformBlock(int index, bool allow_animation_note) {
+	ImGui::PushID(index);
+	ImGui::Checkbox("Visible", &objects[index].visible);
+	ImGui::DragFloat3("Position", &objects[index].position.x, 0.02f, -20.0f, 20.0f, "%.2f");
+	ImGui::DragFloat3("Rotation", &objects[index].rotation.x, 0.5f, -720.0f, 720.0f, "%.1f deg");
+	ImGui::DragFloat3("Scale", &objects[index].scale.x, 0.01f, 0.02f, 20.0f, "%.2f");
+	if (allow_animation_note) {
+		ImGui::TextWrapped("Position and rotation above are the base transform; "
+		                   "the trajectory animation is added on top.");
+	}
+	ImGui::PopID();
+}
+
 void drawSceneTab() {
 	ImGui::SeparatorText("Projection");
 	int projection_mode = camera.perspective ? 0 : 1;
@@ -1071,12 +1775,10 @@ void drawSceneTab() {
 	ImGui::SliderFloat("Near plane", &camera.near_plane, 0.01f, 5.0f, "%.2f");
 	ImGui::SliderFloat("Far plane", &camera.far_plane, 10.0f, 200.0f, "%.1f");
 
-	ImGui::SeparatorText("Main object transform");
-	ImGui::DragFloat3("Position", &objects[0].position.x, 0.02f, -10.0f, 10.0f, "%.2f");
-	ImGui::DragFloat3("Rotation", &objects[0].rotation.x, 0.5f, -720.0f, 720.0f, "%.1f deg");
-	ImGui::DragFloat3("Stretch / scale", &objects[0].scale.x, 0.01f, 0.05f, 5.0f, "%.2f");
+	ImGui::SeparatorText("Main object");
+	drawTransformBlock(0, true);
 
-	ImGui::SeparatorText("Trajectory animation");
+	ImGui::SeparatorText("Trajectory animation (main object)");
 	ImGui::Checkbox("Play", &animation.playing);
 	ImGui::SameLine();
 	if (ImGui::Button("Reset trajectory")) {
@@ -1089,16 +1791,12 @@ void drawSceneTab() {
 	ImGui::SliderFloat("Trajectory phase", &animation.phase, 0.0f, 2.0f * math::pi, "%.2f");
 	ImGui::Text("Animation time: %.2f s", animation.time);
 
-	ImGui::SeparatorText("Additional objects");
+	ImGui::SeparatorText("Scene objects");
 	for (int i = 1; i < max_objects; ++i) {
 		ImGui::PushID(i);
-		ImGui::Text("Object #%d", i + 1);
-		ImGui::Checkbox("Visible", &objects[i].visible);
-		ImGui::SameLine();
-		ImGui::ColorEdit3("Albedo", &objects[i].albedo.x, ImGuiColorEditFlags_NoInputs);
-		ImGui::DragFloat3("Position", &objects[i].position.x, 0.02f, -10.0f, 10.0f, "%.2f");
-		ImGui::DragFloat3("Scale", &objects[i].scale.x, 0.01f, 0.05f, 5.0f, "%.2f");
+		ImGui::Text("Object #%d - %s", i + 1, meshName(objects[i].mesh_index));
 		ImGui::PopID();
+		drawTransformBlock(i, false);
 	}
 }
 
@@ -1123,21 +1821,97 @@ void drawCameraTab() {
 	ImGui::Text("Forward: %.2f, %.2f, %.2f", forward.x, forward.y, forward.z);
 }
 
-void drawMaterialTab() {
-	ImGui::SeparatorText("Blinn-Phong material");
-	ImGui::ColorEdit3("Albedo", &objects[0].albedo.x);
-	ImGui::ColorEdit3("Specular color", &objects[0].specular_color.x);
-	ImGui::SliderFloat("Shininess", &objects[0].shininess, 1.0f, 256.0f, "%.1f");
-	ImGui::SliderFloat("Specular strength", &objects[0].specular_strength, 0.0f, 2.0f, "%.2f");
-	ImGui::Checkbox("Multiply by procedural vertex color", &objects[0].use_vertex_color);
+void drawMaterialsTab() {
+	ImGui::TextWrapped("Each material owns its own descriptor set with the albedo, "
+	                   "specular and emissive images. The model data comes from a "
+	                   "single dynamic uniform buffer; its offset is passed when the "
+	                   "descriptor set is bound.");
 
-	ImGui::SeparatorText("Global ambient light");
-	ImGui::ColorEdit3("Ambient color", &lighting.ambient_color.x);
-	ImGui::SliderFloat("Ambient intensity", &lighting.ambient_intensity, 0.0f, 1.0f, "%.2f");
+	for (int i = 0; i < max_objects; ++i) {
+		ObjectSettings& object = objects[i];
+		ImGui::PushID(i);
+		ImGui::SeparatorText((std::string("Object #") + std::to_string(i + 1) +
+		                      " - " + meshName(object.mesh_index)).c_str());
+
+		int material_index = object.material_index;
+		const char* preview = materials[size_t(material_index)].name.c_str();
+		if (ImGui::BeginCombo("Albedo material", preview)) {
+			for (int m = 0; m < material_count; ++m) {
+				const bool selected = (m == material_index);
+				if (ImGui::Selectable(materials[size_t(m)].name.c_str(), selected)) {
+					object.material_index = m;
+				}
+				if (selected) {
+					ImGui::SetItemDefaultFocus();
+				}
+			}
+			ImGui::EndCombo();
+		}
+
+		const Material& material = materials[size_t(object.material_index)];
+		ImGui::Text("Albedo:   %s", textureName(material.albedo_texture));
+		ImGui::Text("Specular: %s", textureName(material.specular_texture));
+		ImGui::Text("Emissive: %s", textureName(material.emissive_texture));
+
+		ImGui::ColorEdit3("Tint", &object.tint.x);
+		ImGui::SliderFloat("UV scale", &object.uv_scale, 0.25f, 12.0f, "%.2f");
+		ImGui::SliderFloat("Shininess", &object.shininess, 1.0f, 256.0f, "%.1f");
+		ImGui::SliderFloat("Specular strength", &object.specular_strength, 0.0f, 2.0f, "%.2f");
+		ImGui::SliderFloat("Emissive strength", &object.emissive_strength, 0.0f, 2.0f, "%.2f");
+
+		if (i == 0) {
+			ImGui::Checkbox("Animated multi-sampling (push constant)",
+			                &object.nontrivial_sampling);
+			ImGui::TextDisabled("Samples the same albedo image with several "
+			                    "time-dependent UV sets and modulates its color.");
+		}
+
+		ImGui::PopID();
+	}
+}
+
+void drawTexturesTab() {
+	ImGui::Text("Textures loaded from the filesystem: %zu", textures.size());
+
+	if (ImGui::BeginTable("##textures", 4,
+	                      ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+	                      ImGuiTableFlags_SizingStretchProp)) {
+		ImGui::TableSetupColumn("Texture");
+		ImGui::TableSetupColumn("Size");
+		ImGui::TableSetupColumn("Format");
+		ImGui::TableSetupColumn("Path");
+		ImGui::TableHeadersRow();
+
+		for (const Texture& texture : textures) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(textureName(int(&texture - textures.data())));
+			ImGui::TableNextColumn();
+			ImGui::Text("%u x %u", texture.width, texture.height);
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(texture.srgb ? "RGBA8 sRGB" : "RGBA8 UNORM");
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(texture.path.c_str());
+		}
+		ImGui::EndTable();
+	}
+
+	ImGui::SeparatorText("Materials and their descriptor sets");
+	for (const Material& material : materials) {
+		ImGui::BulletText("%s -> albedo %s, specular %s, emissive %s",
+		                  material.name.c_str(),
+		                  textureName(material.albedo_texture),
+		                  textureName(material.specular_texture),
+		                  textureName(material.emissive_texture));
+	}
 }
 
 void drawLightsTab() {
 	ImGui::Checkbox("Show light source helpers", &lighting.show_light_sources);
+
+	ImGui::SeparatorText("Global ambient light");
+	ImGui::ColorEdit3("Ambient color", &lighting.ambient_color.x);
+	ImGui::SliderFloat("Ambient intensity", &lighting.ambient_intensity, 0.0f, 1.0f, "%.2f");
 
 	ImGui::SeparatorText("Directional light");
 	ImGui::DragFloat3("Direction to light", &lighting.directional_direction.x,
@@ -1234,16 +2008,14 @@ void drawLightsTab() {
 }
 
 void drawInterface() {
-	ImGui::SetNextWindowSize(ImVec2(480.0f, 720.0f), ImGuiCond_FirstUseEver);
-	ImGui::Begin("Laboratory 2 - Camera & Blinn-Phong");
+	ImGui::SetNextWindowSize(ImVec2(620.0f, 780.0f), ImGuiCond_FirstUseEver);
+	ImGui::Begin("Laboratory 3 - Texturing");
 
 	ImGui::TextUnformatted("Variant 10: regular dodecahedron");
-	ImGui::Text("FPS: %.1f | Point lights: %zu | Spot lights: %zu",
-	            ImGui::GetIO().Framerate,
-	            lighting.point_lights.size(),
-	            lighting.spot_lights.size());
+	ImGui::Text("FPS: %.1f | Textures: %zu | Materials: %d",
+	            ImGui::GetIO().Framerate, textures.size(), material_count);
 
-	if (ImGui::BeginTabBar("lab2_tabs")) {
+	if (ImGui::BeginTabBar("lab3_tabs")) {
 		if (ImGui::BeginTabItem("Scene")) {
 			drawSceneTab();
 			ImGui::EndTabItem();
@@ -1252,12 +2024,16 @@ void drawInterface() {
 			drawCameraTab();
 			ImGui::EndTabItem();
 		}
-		if (ImGui::BeginTabItem("Lights")) {
-			drawLightsTab();
+		if (ImGui::BeginTabItem("Materials")) {
+			drawMaterialsTab();
 			ImGui::EndTabItem();
 		}
-		if (ImGui::BeginTabItem("Material")) {
-			drawMaterialTab();
+		if (ImGui::BeginTabItem("Textures")) {
+			drawTexturesTab();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem("Lights")) {
+			drawLightsTab();
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();
@@ -1366,24 +2142,23 @@ void updateModelUniforms() {
 			rotation = rotation + animation.spinOffset();
 		}
 
-		const math::Mat4 model = math::compose(position, rotation, objects[i].scale);
-
 		ModelUniform uniform{};
-		uniform.model = model;
-		uniform.albedo[0] = objects[i].albedo.x;
-		uniform.albedo[1] = objects[i].albedo.y;
-		uniform.albedo[2] = objects[i].albedo.z;
-		uniform.albedo[3] = objects[i].use_vertex_color ? 1.0f : 0.0f;
+		uniform.model = math::compose(position, rotation, objects[i].scale);
+		uniform.tint[0] = objects[i].tint.x;
+		uniform.tint[1] = objects[i].tint.y;
+		uniform.tint[2] = objects[i].tint.z;
+		uniform.tint[3] = 1.0f;
 		uniform.specular_color[0] = objects[i].specular_color.x;
 		uniform.specular_color[1] = objects[i].specular_color.y;
 		uniform.specular_color[2] = objects[i].specular_color.z;
 		uniform.specular_color[3] = objects[i].specular_strength;
 		uniform.material[0] = objects[i].shininess;
-		uniform.material[1] = 0.0f;
-		uniform.material[2] = 0.0f;
+		uniform.material[1] = objects[i].emissive_strength;
+		uniform.material[2] = objects[i].uv_scale;
 		uniform.material[3] = 1.0f;
 
-		std::memcpy(gpu_objects[i].uniform_mapped, &uniform, sizeof(uniform));
+		std::memcpy(model_uniform_mapped + VkDeviceSize(i) * model_uniform_stride,
+		            &uniform, sizeof(uniform));
 	}
 }
 
@@ -1435,6 +2210,25 @@ void updateDebugGeometry() {
 bool initialize() {
 	resetScene();
 
+	const VkCommandPoolCreateInfo command_pool_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.queueFamilyIndex = graphics::internal::context.graphics_queue_index,
+	};
+
+	if (vkCreateCommandPool(graphics::internal::context.device, &command_pool_info,
+	                        nullptr, &upload_command_pool) != VK_SUCCESS) {
+		std::cerr << "Failed to create upload command pool\n";
+		return false;
+	}
+
+	stbi_set_flip_vertically_on_load(1);
+
+	if (!createTextureSampler()) {
+		return false;
+	}
+	if (!buildMaterials()) {
+		return false;
+	}
 	if (!createDescriptorLayoutsAndPool()) {
 		return false;
 	}
@@ -1444,7 +2238,7 @@ bool initialize() {
 	if (!allocateDescriptors()) {
 		return false;
 	}
-	if (!createVertexBuffer()) {
+	if (!createMeshes()) {
 		return false;
 	}
 	if (!createMainPipeline()) {
@@ -1489,8 +2283,20 @@ void shutdown() {
 		vkDestroyShaderModule(context.device, debug_fragment_shader_module, nullptr);
 	}
 
-	if (vertex_buffer != VK_NULL_HANDLE) {
-		vmaDestroyBuffer(context.allocator, vertex_buffer, vertex_buffer_allocation);
+	for (GpuMesh& gpu_mesh : gpu_meshes) {
+		if (gpu_mesh.vertex_buffer != VK_NULL_HANDLE) {
+			vmaDestroyBuffer(context.allocator, gpu_mesh.vertex_buffer,
+			                 gpu_mesh.vertex_allocation);
+		}
+		if (gpu_mesh.index_buffer != VK_NULL_HANDLE) {
+			vmaDestroyBuffer(context.allocator, gpu_mesh.index_buffer,
+			                 gpu_mesh.index_allocation);
+		}
+	}
+
+	if (model_uniform_buffer != VK_NULL_HANDLE) {
+		vmaDestroyBuffer(context.allocator, model_uniform_buffer,
+		                 model_uniform_allocation);
 	}
 	if (scene_uniform_buffer != VK_NULL_HANDLE) {
 		vmaDestroyBuffer(context.allocator, scene_uniform_buffer,
@@ -1512,18 +2318,29 @@ void shutdown() {
 		vmaDestroyBuffer(context.allocator, debug_line_buffer,
 		                 debug_line_allocation);
 	}
-	for (auto& object : gpu_objects) {
-		if (object.uniform_buffer != VK_NULL_HANDLE) {
-			vmaDestroyBuffer(context.allocator, object.uniform_buffer,
-			                 object.uniform_allocation);
+
+	for (Texture& texture : textures) {
+		if (texture.view != VK_NULL_HANDLE) {
+			vkDestroyImageView(context.device, texture.view, nullptr);
 		}
+		if (texture.image != VK_NULL_HANDLE) {
+			vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+		}
+	}
+	textures.clear();
+
+	if (texture_sampler != VK_NULL_HANDLE) {
+		vkDestroySampler(context.device, texture_sampler, nullptr);
+	}
+	if (upload_command_pool != VK_NULL_HANDLE) {
+		vkDestroyCommandPool(context.device, upload_command_pool, nullptr);
 	}
 
 	if (descriptor_pool != VK_NULL_HANDLE) {
 		vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
 	}
-	if (model_set_layout != VK_NULL_HANDLE) {
-		vkDestroyDescriptorSetLayout(context.device, model_set_layout, nullptr);
+	if (material_set_layout != VK_NULL_HANDLE) {
+		vkDestroyDescriptorSetLayout(context.device, material_set_layout, nullptr);
 	}
 	if (scene_set_layout != VK_NULL_HANDLE) {
 		vkDestroyDescriptorSetLayout(context.device, scene_set_layout, nullptr);
@@ -1561,7 +2378,7 @@ void render(const graphics::internal::FrameData& fd) {
 	vkBeginCommandBuffer(fd.command_buffer, &begin);
 
 	const VkClearValue clear_values[] = {
-		{ .color = {{ 0.035f, 0.035f, 0.055f, 1.0f }} },
+		{ .color = {{ 0.02f, 0.025f, 0.04f, 1.0f }} },
 		{ .depthStencil = { 1.0f, 0 } },
 	};
 
@@ -1595,18 +2412,40 @@ void render(const graphics::internal::FrameData& fd) {
 	vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
 	                        pipeline_layout, 0, 1, &scene_descriptor_set, 0, nullptr);
 
-	const VkDeviceSize vertex_buffer_offset = 0;
-	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vertex_buffer, &vertex_buffer_offset);
-
 	for (int i = 0; i < max_objects; ++i) {
 		if (!objects[i].visible) {
 			continue;
 		}
+
+		const Material& material = materials[size_t(objects[i].material_index)];
+		const GpuMesh& gpu_mesh = gpu_meshes[objects[i].mesh_index];
+
+		// The dynamic offset selects this object's ModelUniform from the
+		// shared dynamic uniform buffer.
+		const uint32_t dynamic_offset = uint32_t(VkDeviceSize(i) * model_uniform_stride);
 		vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-		                        pipeline_layout, 1, 1, &gpu_objects[i].descriptor_set,
-		                        0, nullptr);
-		vkCmdDraw(fd.command_buffer, vertex_count, 1, 0, 0);
+		                        pipeline_layout, 1, 1, &material.descriptor_set,
+		                        1, &dynamic_offset);
+
+		const ObjectPushConstants push_constants = {
+			.flags = objects[i].nontrivial_sampling ? push_flag_animated_sampling : 0u,
+			.time = sampling_time,
+			.emissive_scale = 1.0f,
+			.padding = 0.0f,
+		};
+		vkCmdPushConstants(fd.command_buffer, pipeline_layout,
+		                   VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+		                   sizeof(push_constants), &push_constants);
+
+		const VkDeviceSize vertex_buffer_offset = 0;
+		vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &gpu_mesh.vertex_buffer,
+		                       &vertex_buffer_offset);
+		vkCmdBindIndexBuffer(fd.command_buffer, gpu_mesh.index_buffer, 0,
+		                     VK_INDEX_TYPE_UINT32);
+		vkCmdDrawIndexed(fd.command_buffer, gpu_mesh.index_count, 1, 0, 0, 0);
 	}
+
+	const VkDeviceSize vertex_buffer_offset = 0;
 
 	if (debug_triangle_vertex_count > 0) {
 		vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,

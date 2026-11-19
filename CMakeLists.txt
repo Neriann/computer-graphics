@@ -8,6 +8,7 @@ add_executable(${PROJECT_NAME}
 	source/graphics_internal.cpp
 	source/application.cpp
 	source/mesh.cpp
+	source/image.cpp
 )
 
 if(LINUX)
@@ -74,7 +75,11 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 	GPUOpen::VulkanMemoryAllocator
 )
 
-target_include_directories(${PROJECT_NAME} PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_include_directories(${PROJECT_NAME} PRIVATE
+	${imgui_SOURCE_DIR}
+	${imgui_SOURCE_DIR}/backends
+	${CMAKE_SOURCE_DIR}/third_party
+)
 target_sources(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
 	${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp
@@ -88,7 +93,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 # Compile shaders
 find_program(GLSLC_FOUND glslc)
 if(NOT GLSLC_FOUND)
-	find_program(GLSLANG_FOUND glslangValidator)
+	find_program(GLSLANG_FOUND glslangValidator glslang)
 endif()
 
 if(GLSLC_FOUND OR GLSLANG_FOUND)
