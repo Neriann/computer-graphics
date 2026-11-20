@@ -18,6 +18,7 @@ layout(location = 2) out vec3 fragWorldPosition;
 
 void main() {
 	gl_Position = ubo.mvp * vec4(inPosition, 1.0);
+	gl_Position.y = -gl_Position.y;
 
 	vec4 world_position = ubo.model * vec4(inPosition, 1.0);
 	fragWorldPosition = world_position.xyz;

@@ -64,6 +64,7 @@ std::vector<Vertex> createDodecahedron(float radius) {
 		math::Vec3 normal;
 	};
 
+	// create sides of 5 vertices
 	std::vector<Face> faces;
 	std::set<std::array<int, 5>> unique_faces;
 
@@ -73,16 +74,17 @@ std::vector<Vertex> createDodecahedron(float radius) {
 	for (int i = 0; i < vertex_count; ++i) {
 		for (int j = i + 1; j < vertex_count; ++j) {
 			for (int k = j + 1; k < vertex_count; ++k) {
+				// search 5 vertices on one side
 				const math::Vec3 a = positions[i];
 				const math::Vec3 b = positions[j];
 				const math::Vec3 c = positions[k];
 
 				math::Vec3 normal = math::cross(b - a, c - a);
 				const float normal_length = math::length(normal);
-				if (normal_length < 1e-6f) {
+				if (normal_length < 1e-6f) { // if both vectors lie on one line
 					continue;
 				}
-				normal = normal * (1.0f / normal_length);
+				normal = normal * (1.0f / normal_length); // singular normal
 
 				const float plane_distance = math::dot(normal, a);
 
@@ -92,7 +94,7 @@ std::vector<Vertex> createDodecahedron(float radius) {
 				int face_vertex_count = 0;
 
 				for (int v = 0; v < vertex_count; ++v) {
-					const float distance = math::dot(normal, positions[v]) - plane_distance;
+					const float distance = math::dot(normal, positions[v]) - plane_distance; // check ~equals of normal
 					if (distance > plane_epsilon) {
 						all_below_or_on_plane = false;
 					}
@@ -148,6 +150,7 @@ std::vector<Vertex> createDodecahedron(float radius) {
 		}
 	}
 
+	// cut pentagon into triangles
 	std::vector<Vertex> vertices;
 	vertices.reserve(faces.size() * 9);
 
