@@ -82,8 +82,8 @@ void main() {
 	for (int i = 0; i < point_count; ++i) {
 		vec3 to_light = pointLights.lights[i].position.xyz - fragWorldPosition;
 		float distance_squared = max(dot(to_light, to_light), 0.001);
-		vec3 light_direction = to_light * inversesqrt(distance_squared);
-		float attenuation = 1.0 / distance_squared;
+		vec3 light_direction = to_light * inversesqrt(distance_squared); // normalize
+		float attenuation = 1.0 / distance_squared; // I ~ 1/r^2
 
 		color += blinnPhong(normal, view_direction, light_direction,
 		                    pointLights.lights[i].colorIntensity.rgb,
