@@ -127,6 +127,7 @@ if(GLSLC_FOUND OR GLSLANG_FOUND)
 	# To compile shader file, use compile_shader function with a file name
 	# of a shader inside shaders directory. See example below:
 
+	compile_shader(shadow.vert)
 	compile_shader(shape.vert)
 	compile_shader(shape.frag)
 	compile_shader(debug.vert)
