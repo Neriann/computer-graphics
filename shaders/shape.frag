@@ -11,6 +11,9 @@ layout(set = 0, binding = 0) uniform SceneUniform {
 	vec4 directionalDirection;
 	vec4 directionalColor;
 	vec4 lightCounts;
+	mat4 sunViewProjection;
+	mat4 spotViewProjection;
+	vec4 shadowOptions;
 } scene;
 
 layout(set = 1, binding = 0) uniform ModelUniform {
@@ -52,7 +55,34 @@ layout(std430, set = 0, binding = 2) readonly buffer SpotLightBuffer {
 	SpotLight lights[];
 } spotLights;
 
+layout(set = 0, binding = 3) uniform sampler2DShadow sunShadowMap;
+layout(set = 0, binding = 4) uniform sampler2DShadow spotShadowMap;
+
 layout(location = 0) out vec4 outColor;
+
+// The depth pass uses a positive-height viewport. Its depth is already [0, 1].
+float shadowVisibility(sampler2DShadow shadowMap, mat4 lightMatrix, vec3 worldPosition) {
+	vec4 clip = lightMatrix * vec4(worldPosition, 1.0);
+	if (clip.w <= 0.0) {
+		return 1.0;
+	}
+
+	vec3 projected = clip.xyz / clip.w;
+	vec2 uv = projected.xy * 0.5 + 0.5;
+	if (projected.z <= 0.0 || projected.z >= 1.0 ||
+	    any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+		return 1.0;
+	}
+
+	vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+	float visibility = 0.0;
+	for (int y = -1; y <= 1; ++y) {
+		for (int x = -1; x <= 1; ++x) {
+			visibility += textureLod(shadowMap, vec3(uv + vec2(x, y) * texel, projected.z), 0.0);
+		}
+	}
+	return visibility / 9.0;
+}
 
 // Samples the same albedo image several times with different, time-dependent
 // texture coordinates and modulates the result with an animated color. This is
@@ -127,7 +157,12 @@ void main() {
 
 	// Directional light.
 	vec3 directional_l = normalize(scene.directionalDirection.xyz);
-	color += blinnPhong(normal, view_direction, directional_l,
+	float sunVisibility = 1.0;
+	if (scene.shadowOptions.x > 0.0 && scene.directionalDirection.w > 0.0 &&
+	    dot(normal, directional_l) > 0.0) {
+		sunVisibility = shadowVisibility(sunShadowMap, scene.sunViewProjection, fragWorldPosition);
+	}
+	color += sunVisibility * blinnPhong(normal, view_direction, directional_l,
 	                    scene.directionalColor.rgb, scene.directionalDirection.w,
 	                    albedo, specular_color, shininess);
 
@@ -159,6 +194,9 @@ void main() {
 		float outer_cos = spotLights.lights[i].colorOuterCos.w;
 		float cone = smoothstep(outer_cos, inner_cos, cos_angle);
 		float attenuation = cone / distance_squared;
+		if (i == int(scene.shadowOptions.y) && cone > 0.0 && dot(normal, light_direction) > 0.0) {
+			attenuation *= shadowVisibility(spotShadowMap, scene.spotViewProjection, fragWorldPosition);
+		}
 
 		color += blinnPhong(normal, view_direction, light_direction,
 		                    spotLights.lights[i].colorOuterCos.rgb,
