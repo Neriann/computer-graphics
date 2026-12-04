@@ -2,7 +2,7 @@
 
 ## Getting started
 
-You need C++ compiler, Vulkan SDK and CMake installed before you can build this project.
+You need a C++ compiler, the Vulkan SDK and CMake. Lab 4 requires a Vulkan 1.3 device with Dynamic Rendering.
 
 This project uses C++20 standard and thus requires either of those compilers:
 - GCC 10.X
@@ -49,10 +49,14 @@ cmake --build build-release --parallel # for release
 
 ### Running
 
-`build-*` directory will contain the executable in one of the subdirectories after successful build.
+On GNU/Linux, run the debug build from the project root.
 
-For `msvc-{debug|release}` builds output subdirectory is set to `Debug` or `Release` respectively.
-For other configurations output subdirectory is set to `vulkan-starter-app`.
+```bash
+./build-debug/vulkan-starter-app
+```
+
+In the **Shadows** tab, toggle sun and spotlight shadows and adjust sun coverage
+and depth bias. See [the Lab 4 report](REPORT_LAB4.md) for implementation details.
 
 **Make sure your working directory is set to the project root!**
 Project root is where this README file resides. Otherwise, the
