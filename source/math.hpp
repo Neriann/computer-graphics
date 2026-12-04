@@ -14,6 +14,14 @@ inline float clamp(float value, float min, float max) {
 	return value < min ? min : (value > max ? max : value);
 }
 
+struct Vec2 {
+	float x = 0.0f;
+	float y = 0.0f;
+
+	Vec2() = default;
+	Vec2(float x, float y) : x(x), y(y) {}
+};
+
 struct Vec3 {
 	float x = 0.0f;
 	float y = 0.0f;

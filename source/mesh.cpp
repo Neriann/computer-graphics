@@ -9,18 +9,12 @@ namespace mesh {
 
 namespace {
 
-math::Vec3 makeColor(const math::Vec3& position, float radius) {
-	const float scale = 0.5f / radius;
-	return {
-		math::clamp(0.5f + position.x * scale, 0.0f, 1.0f),
-		math::clamp(0.5f + position.y * scale, 0.0f, 1.0f),
-		math::clamp(0.5f + position.z * scale, 0.0f, 1.0f),
-	};
-}
+struct Face {
+	std::array<int, 5> indices;
+	math::Vec3 normal;
+};
 
-} // namespace
-
-std::vector<Vertex> createDodecahedron(float radius) {
+std::vector<math::Vec3> generateDodecahedronPositions(float radius) {
 	const float phi = (1.0f + std::sqrt(5.0f)) * 0.5f;
 	const float inv_phi = 1.0f / phi;
 
@@ -59,11 +53,10 @@ std::vector<Vertex> createDodecahedron(float radius) {
 		position = position * normalization;
 	}
 
-	struct Face {
-		std::array<int, 5> indices;
-		math::Vec3 normal;
-	};
+	return positions;
+}
 
+std::vector<Face> findPentagonalFaces(const std::vector<math::Vec3>& positions) {
 	std::vector<Face> faces;
 	std::set<std::array<int, 5>> unique_faces;
 
@@ -148,29 +141,80 @@ std::vector<Vertex> createDodecahedron(float radius) {
 		}
 	}
 
-	std::vector<Vertex> vertices;
-	vertices.reserve(faces.size() * 9);
+	return faces;
+}
+
+} // namespace
+
+MeshData createDodecahedron(float radius) {
+	const std::vector<math::Vec3> positions = generateDodecahedronPositions(radius);
+	const std::vector<Face> faces = findPentagonalFaces(positions);
+
+	MeshData result;
+	result.vertices.reserve(faces.size() * 5);
+	result.indices.reserve(faces.size() * 9);
 
 	for (const auto& face : faces) {
-		for (int triangle = 1; triangle < 4; ++triangle) {
-			const int triangle_indices[] = {
-				face.indices[0],
-				face.indices[triangle],
-				face.indices[triangle + 1],
-			};
-
-			for (int index : triangle_indices) {
-				const math::Vec3& position = positions[index];
-				vertices.push_back({
-					.position = position,
-					.color = makeColor(position, radius),
-					.normal = face.normal,
-				});
-			}
+		math::Vec3 center;
+		for (int index : face.indices) {
+			center = center + positions[index];
 		}
+		center = center * (1.0f / 5.0f);
+
+		// Generate a tangent frame in the plane of the pentagon. Its radius is
+		// used to normalize the coordinates into [0, 1] for every face.
+		const math::Vec3 to_first = math::normalize(positions[face.indices[0]] - center);
+		const math::Vec3 bitangent = math::normalize(math::cross(face.normal, to_first));
+		const float face_radius =
+			std::max(math::length(positions[face.indices[0]] - center), 1e-5f);
+
+		const uint32_t base_index = uint32_t(result.vertices.size());
+
+		for (int index : face.indices) {
+			const math::Vec3& position = positions[index];
+			const math::Vec3 local = position - center;
+
+			result.vertices.push_back({
+				.position = position,
+				.normal = face.normal,
+				.tex_coord = {
+					0.5f + 0.5f * math::dot(local, to_first) / face_radius,
+					0.5f + 0.5f * math::dot(local, bitangent) / face_radius,
+				},
+			});
+		}
+
+		// A pentagon is split into a triangle fan: (0, 1, 2), (0, 2, 3), (0, 3, 4).
+		result.indices.push_back(base_index + 0);
+		result.indices.push_back(base_index + 1);
+		result.indices.push_back(base_index + 2);
+		result.indices.push_back(base_index + 0);
+		result.indices.push_back(base_index + 2);
+		result.indices.push_back(base_index + 3);
+		result.indices.push_back(base_index + 0);
+		result.indices.push_back(base_index + 3);
+		result.indices.push_back(base_index + 4);
 	}
 
-	return vertices;
+	return result;
+}
+
+MeshData createPlane(float width, float depth) {
+	MeshData result;
+
+	const float half_width = width * 0.5f;
+	const float half_depth = depth * 0.5f;
+
+	result.vertices = {
+		{ .position = { -half_width, 0.0f, -half_depth }, .normal = { 0.0f, 1.0f, 0.0f }, .tex_coord = { 0.0f, 0.0f } },
+		{ .position = {  half_width, 0.0f, -half_depth }, .normal = { 0.0f, 1.0f, 0.0f }, .tex_coord = { 1.0f, 0.0f } },
+		{ .position = {  half_width, 0.0f,  half_depth }, .normal = { 0.0f, 1.0f, 0.0f }, .tex_coord = { 1.0f, 1.0f } },
+		{ .position = { -half_width, 0.0f,  half_depth }, .normal = { 0.0f, 1.0f, 0.0f }, .tex_coord = { 0.0f, 1.0f } },
+	};
+
+	result.indices = { 0, 1, 2, 0, 2, 3 };
+
+	return result;
 }
 
 } // namespace mesh
