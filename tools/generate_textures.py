@@ -126,6 +126,10 @@ def make_grid_textures() -> None:
     specular += 0.12 * smoothstep(0.1, 0.7, glow) * inner
     save("specular_grid.png", np.repeat(np.clip(specular, 0.0, 1.0)[..., None], 3, axis=2))
 
+    intensity = 0.55 + 0.45 * smoothstep(-0.30, 0.30, glow)
+    palette = colorize(smoothstep(-0.3, 0.3, glow), (0.04, 0.55, 0.85), (0.30, 0.95, 1.0))
+    save("emissive_noise.png", (line * intensity)[..., None] * palette)
+
 
 def make_brick_textures() -> None:
     x, y = grid_coords()
@@ -197,31 +201,40 @@ def make_marble_textures() -> None:
 def make_metal_textures() -> None:
     x, y = grid_coords()
     cells = 4
-    cell = 1.0 / cells
-    fx = np.mod(x, cell) / cell
-    fy = np.mod(y, cell) / cell
-    edge = np.maximum(
-        smoothstep(0.0, 0.018, fx) * smoothstep(0.0, 0.018, 1.0 - fx),
-        smoothstep(0.0, 0.018, fy) * smoothstep(0.0, 0.018, 1.0 - fy),
-    )
+    fx = np.mod(x * cells, 1.0)
+    fy = np.mod(y * cells, 1.0)
+    seam_distance = np.minimum(np.minimum(fx, 1.0 - fx), np.minimum(fy, 1.0 - fy))
+    panel = smoothstep(0.016, 0.030, seam_distance)
+    bevel = panel * (1.0 - smoothstep(0.030, 0.055, seam_distance))
     panel_id = hash_grid(SIZE, cells, 61)
     brushed = fbm(SIZE, 64, 3, 62)
-    brushed = 0.5 + 0.5 * np.sin(y * 900.0 + brushed * 20.0)
-    rivet_x = np.mod(x, cell) - cell * 0.5
-    rivet_y = np.mod(y, cell) - cell * 0.5
+    brushed = 0.5 + 0.5 * np.sin(y * 144 * (2.0 * np.pi) + brushed * 20.0)
+    rivet_x = np.minimum(fx, 1.0 - fx) - 0.085
+    rivet_y = (np.minimum(fy, 1.0 - fy) - 0.15) * 0.5
     rivet_distance = np.sqrt(rivet_x * rivet_x + rivet_y * rivet_y)
     rivet = 1.0 - smoothstep(0.012, 0.02, rivet_distance)
     rivet_ring = smoothstep(0.018, 0.024, rivet_distance) * (1.0 - smoothstep(0.024, 0.03, rivet_distance))
 
-    base = 0.18 + 0.20 * panel_id + 0.10 * brushed
-    rgb = colorize(edge * base + (1.0 - edge) * 0.04,
-                   (0.025, 0.03, 0.035), (0.42, 0.46, 0.50))
-    rgb += rivet[..., None] * np.array([0.35, 0.38, 0.42], dtype=np.float32)
+    slot_x = np.abs(fx - 0.5)
+    slot_y = np.abs(fy - 0.5)
+    recess = (1.0 - smoothstep(0.28, 0.30, slot_x)) * (1.0 - smoothstep(0.08, 0.10, slot_y))
+    insert = (1.0 - smoothstep(0.25, 0.27, slot_x)) * (1.0 - smoothstep(0.04, 0.06, slot_y))
+
+    base = 0.45 + 0.22 * panel_id + 0.13 * brushed
+    rgb = colorize(panel * base + 0.15 * bevel,
+                   (0.045, 0.052, 0.064), (0.58, 0.62, 0.67))
+    rgb += rivet[..., None] * np.array([0.18, 0.18, 0.18], dtype=np.float32)
     rgb -= rivet_ring[..., None] * np.array([0.10, 0.10, 0.10], dtype=np.float32)
+    rgb *= (1.0 - 0.84 * recess)[..., None]
+    rgb += insert[..., None] * np.array([0.08, 0.32, 0.39], dtype=np.float32)
     save("albedo_metal.png", rgb)
 
-    specular = 0.45 * edge + 0.35 * brushed * edge + 0.8 * rivet
+    specular = (panel * (0.45 + 0.35 * brushed) + 0.35 * rivet) * (1.0 - 0.85 * recess)
     save("specular_metal.png", np.repeat(np.clip(specular, 0.0, 1.0)[..., None], 3, axis=2))
+
+    intensity = 0.85 + 0.15 * smoothstep(-0.3, 0.3, fbm(SIZE, 16, 3, 93))
+    emissive = (insert * intensity)[..., None] * np.array([0.25, 0.85, 1.0], dtype=np.float32)
+    save("emissive_circuit.png", emissive)
 
 
 def make_floor_textures() -> None:
@@ -245,46 +258,6 @@ def make_floor_textures() -> None:
     save("specular_floor.png", np.repeat(np.clip(specular, 0.0, 1.0)[..., None], 3, axis=2))
 
 
-def make_emissive_noise() -> None:
-    x, y = grid_coords()
-    cells = 4
-    grid = np.maximum(
-        smoothstep(0.0, 0.02, np.mod(x, 1.0 / cells) * cells) *
-        smoothstep(0.0, 0.02, 1.0 - np.mod(x, 1.0 / cells) * cells),
-        smoothstep(0.0, 0.02, np.mod(y, 1.0 / cells) * cells) *
-        smoothstep(0.0, 0.02, 1.0 - np.mod(y, 1.0 / cells) * cells),
-    )
-    noise = fbm(SIZE, 6, 5, 81)
-    noise2 = fbm(SIZE, 10, 4, 82)
-    field = noise * 0.65 + noise2 * 0.35
-    glow = smoothstep(-0.30, 0.30, field)
-    palette = colorize(smoothstep(-0.5, 0.9, noise2), (0.04, 0.28, 0.85), (1.0, 0.22, 0.72))
-    rgb = (0.10 + 0.90 * glow)[..., None] * palette
-    rgb += (grid * 0.30 * glow)[..., None] * np.array([0.2, 0.9, 1.0], dtype=np.float32)
-    rgb += smoothstep(0.40, 0.70, field)[..., None] * np.array([0.75, 0.90, 1.0], dtype=np.float32)
-    save("emissive_noise.png", rgb)
-
-
-def make_emissive_circuit() -> None:
-    x, y = grid_coords()
-    cells_x = 8
-    cells_y = 5
-    fx = np.mod(x, 1.0 / cells_x) * cells_x
-    fy = np.mod(y, 1.0 / cells_y) * cells_y
-    horizontal = smoothstep(0.0, 0.035, fy) * smoothstep(0.0, 0.035, 1.0 - fy)
-    vertical = smoothstep(0.0, 0.03, fx) * smoothstep(0.0, 0.03, 1.0 - fx)
-    active_rows = hash_grid(SIZE, cells_y, 91)
-    active_cols = hash_grid(SIZE, cells_x, 92)
-    lines = horizontal * active_rows + vertical * active_cols
-    lines = np.clip(lines, 0.0, 1.0)
-    nodes = (1.0 - smoothstep(0.0, 0.06, np.abs(fx - 0.5))) * \
-            (1.0 - smoothstep(0.0, 0.06, np.abs(fy - 0.5)))
-    noise = 0.7 + 0.3 * (0.5 + 0.5 * fbm(SIZE, 16, 3, 93))
-    rgb = (lines * noise)[..., None] * np.array([0.25, 0.85, 1.0], dtype=np.float32)
-    rgb += (nodes * 0.9)[..., None] * np.array([1.0, 0.75, 0.35], dtype=np.float32)
-    save("emissive_circuit.png", rgb)
-
-
 if __name__ == "__main__":
     make_grid_textures()
     make_brick_textures()
@@ -292,5 +265,3 @@ if __name__ == "__main__":
     make_marble_textures()
     make_metal_textures()
     make_floor_textures()
-    make_emissive_noise()
-    make_emissive_circuit()
